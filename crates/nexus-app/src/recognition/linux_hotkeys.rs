@@ -1,39 +1,700 @@
-//! X11 only. Never use the overlay's permissive fallback for unknown focus.
-use crate::overlay::platform::x11::Conn;
+//! Linux voice hotkey injection: plain X11 uses XTest gated on game focus; Wayland supports
+//! `/dev/uinput`, the XDG `RemoteDesktop` portal (over D-Bus via `zbus`), and XWayland `XTest`.
+
+use super::WaylandHotkeyBackend;
+use crate::overlay::platform::{
+    self,
+    x11::{Conn, lost as x11_lost},
+};
 use crossbeam_channel::{Sender, bounded};
-use std::{ffi::CString, thread, time::Duration};
+use egui::Key;
+use parking_lot::Mutex;
+use std::{
+    collections::HashMap,
+    ffi::CString,
+    fs::{File, OpenOptions},
+    io::Write,
+    os::fd::AsRawFd,
+    os::unix::fs::OpenOptionsExt,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 use x11_dl::xtest::Xf86vmode;
+use zbus::{
+    blocking::{Connection, Proxy},
+    zvariant::{OwnedObjectPath, OwnedValue, Value},
+};
 
-pub(super) struct GameHotkeys(Sender<String>);
+const HOLD_KEY: Duration = Duration::from_millis(55);
 
-impl GameHotkeys {
-    pub(super) fn start() -> Self {
-        let (tx, rx) = bounded::<String>(1);
-        if let Err(e) = thread::Builder::new().name("nexus-game-hotkeys".into()).spawn(move || {
-            if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
-                return;
-            }
-            let (Some(conn), Ok(test)) = (Conn::open(false), Xf86vmode::open()) else {
-                return;
-            };
-            for binding in rx {
-                send(&conn, &test, &binding);
-            }
-        }) {
-            tracing::warn!(%e, "Could not start X11 voice hotkeys");
-        }
-        Self(tx)
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortalState {
+    Unavailable,
+    NotAuthorized,
+    SavedToken,
+    Authorizing,
+    Authorized,
+    Error(String),
+}
 
-    pub(super) fn trigger(&self, binding: &str) {
-        if !binding.trim().is_empty() {
-            let _ = self.0.try_send(binding.to_owned());
+#[derive(Debug, Clone)]
+pub struct HotkeyStatus {
+    pub effective: Option<WaylandHotkeyBackend>,
+    pub uinput_writable: bool,
+    pub portal_state: PortalState,
+    pub xtest_available: bool,
+    pub last_error: Option<String>,
+}
+
+impl Default for HotkeyStatus {
+    fn default() -> Self {
+        Self {
+            effective: None,
+            uinput_writable: false,
+            portal_state: PortalState::NotAuthorized,
+            xtest_available: false,
+            last_error: None,
         }
     }
 }
 
-fn send(conn: &Conn, test: &Xf86vmode, binding: &str) {
-    if !conn.game_has_focus() {
+enum HotkeyCmd {
+    Trigger(String),
+    Configure(WaylandHotkeyBackend, Option<String>),
+    Recheck,
+    AuthorizePortal,
+}
+
+pub(super) struct GameHotkeys {
+    tx: Sender<HotkeyCmd>,
+    status: Arc<Mutex<HotkeyStatus>>,
+    new_restore_token: Arc<Mutex<Option<String>>>,
+}
+
+impl GameHotkeys {
+    pub(super) fn start(ctx: egui::Context) -> Self {
+        let (tx, rx) = bounded::<HotkeyCmd>(16);
+        let status = Arc::new(Mutex::new(HotkeyStatus::default()));
+        let new_restore_token = Arc::new(Mutex::new(None));
+        let worker_status = status.clone();
+        let worker_token = new_restore_token.clone();
+        if let Err(e) = thread::Builder::new().name("nexus-game-hotkeys".into()).spawn(move || {
+            run_worker(ctx, rx, worker_status, worker_token);
+        }) {
+            tracing::warn!(%e, "Could not start voice hotkeys");
+            status.lock().last_error = Some(e.to_string());
+        }
+        Self {
+            tx,
+            status,
+            new_restore_token,
+        }
+    }
+
+    pub(super) fn trigger(&self, binding: &str) {
+        if !binding.trim().is_empty() {
+            let _ = self.tx.try_send(HotkeyCmd::Trigger(binding.to_owned()));
+        }
+    }
+
+    pub(super) fn configure(&self, backend: WaylandHotkeyBackend, restore_token: Option<String>) {
+        let _ = self.tx.send(HotkeyCmd::Configure(backend, restore_token));
+    }
+
+    pub(super) fn recheck(&self) {
+        let _ = self.tx.send(HotkeyCmd::Recheck);
+    }
+
+    pub(super) fn authorize_portal(&self) {
+        let _ = self.tx.send(HotkeyCmd::AuthorizePortal);
+    }
+
+    pub(super) fn status(&self) -> HotkeyStatus {
+        self.status.lock().clone()
+    }
+
+    pub(super) fn take_restore_token(&self) -> Option<String> {
+        self.new_restore_token.lock().take()
+    }
+}
+
+struct Capabilities {
+    uinput: bool,
+    portal: bool,
+    xtest: bool,
+}
+
+impl Capabilities {
+    fn probe() -> Self {
+        Self {
+            uinput: probe_uinput(),
+            portal: platform::is_wayland_session() && probe_portal(),
+            xtest: probe_xtest(),
+        }
+    }
+}
+
+fn resolve_backend(configured: WaylandHotkeyBackend, uinput: bool, portal: bool, xtest: bool) -> Option<WaylandHotkeyBackend> {
+    match configured {
+        WaylandHotkeyBackend::Auto => {
+            if uinput {
+                Some(WaylandHotkeyBackend::Uinput)
+            } else if portal {
+                Some(WaylandHotkeyBackend::RemoteDesktopPortal)
+            } else if xtest {
+                Some(WaylandHotkeyBackend::XWaylandXTest)
+            } else {
+                None
+            }
+        }
+        WaylandHotkeyBackend::Uinput => uinput.then_some(WaylandHotkeyBackend::Uinput),
+        WaylandHotkeyBackend::RemoteDesktopPortal => portal.then_some(WaylandHotkeyBackend::RemoteDesktopPortal),
+        WaylandHotkeyBackend::XWaylandXTest => xtest.then_some(WaylandHotkeyBackend::XWaylandXTest),
+    }
+}
+
+struct WorkerState {
+    ctx: egui::Context,
+    status: Arc<Mutex<HotkeyStatus>>,
+    new_restore_token: Arc<Mutex<Option<String>>>,
+    configured: WaylandHotkeyBackend,
+    restore_token: Option<String>,
+    caps: Capabilities,
+    uinput: Option<UinputKeyboard>,
+    portal: Option<PortalSession>,
+    xtest: Option<(Conn, Xf86vmode)>,
+    last_error: Option<String>,
+}
+
+impl WorkerState {
+    fn portal_state(&self, override_state: Option<PortalState>) -> PortalState {
+        if let Some(state) = override_state {
+            return state;
+        }
+        if !self.caps.portal {
+            PortalState::Unavailable
+        } else if self.portal.is_some() {
+            PortalState::Authorized
+        } else if self.restore_token.is_some() {
+            PortalState::SavedToken
+        } else {
+            PortalState::NotAuthorized
+        }
+    }
+
+    fn publish(&self, portal_override: Option<PortalState>) {
+        let effective = resolve_backend(self.configured, self.caps.uinput, self.caps.portal, self.caps.xtest);
+        *self.status.lock() = HotkeyStatus {
+            effective,
+            uinput_writable: self.caps.uinput,
+            portal_state: self.portal_state(portal_override),
+            xtest_available: self.caps.xtest,
+            last_error: self.last_error.clone(),
+        };
+        self.ctx.request_repaint();
+    }
+
+    fn authorize_portal(&mut self) -> bool {
+        self.caps.portal = probe_portal();
+        if !self.caps.portal {
+            self.portal = None;
+            self.last_error = Some("XDG RemoteDesktop portal is unavailable on this desktop session.".into());
+            self.publish(Some(PortalState::Unavailable));
+            return false;
+        }
+        self.last_error = None;
+        self.publish(Some(PortalState::Authorizing));
+        match PortalSession::authorize(self.restore_token.as_deref()) {
+            Ok((session, new_token)) => {
+                self.portal = Some(session);
+                if let Some(token) = new_token {
+                    self.restore_token = Some(token.clone());
+                    *self.new_restore_token.lock() = Some(token);
+                }
+                self.publish(Some(PortalState::Authorized));
+                true
+            }
+            Err(PortalAuthError::Cancelled) => {
+                self.portal = None;
+                self.publish(Some(PortalState::NotAuthorized));
+                false
+            }
+            Err(PortalAuthError::Failed(msg)) => {
+                self.portal = None;
+                self.last_error = Some(msg.clone());
+                self.publish(Some(PortalState::Error(msg)));
+                false
+            }
+        }
+    }
+
+    fn trigger(&mut self, binding: &str) {
+        if !platform::is_wayland_session() {
+            if let Err(err) = self.trigger_xtest(binding, true) {
+                self.last_error = Some(err);
+                self.publish(None);
+            }
+            return;
+        }
+        let Some(backend) = resolve_backend(self.configured, self.caps.uinput, self.caps.portal, self.caps.xtest) else {
+            self.caps = Capabilities::probe();
+            self.last_error = Some("No Wayland hotkey backend is available (check Wayland hotkeys setup in Settings).".into());
+            self.publish(None);
+            return;
+        };
+        let result = match backend {
+            WaylandHotkeyBackend::Uinput => self.trigger_uinput(binding),
+            WaylandHotkeyBackend::RemoteDesktopPortal => self.trigger_portal(binding),
+            WaylandHotkeyBackend::XWaylandXTest => self.trigger_xtest(binding, false),
+            WaylandHotkeyBackend::Auto => unreachable!("resolve_backend always returns a concrete backend"),
+        };
+        match result {
+            Ok(()) => {
+                if self.last_error.take().is_some() {
+                    self.publish(None);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%binding, %err, "Wayland voice hotkey failed");
+                self.last_error = Some(err);
+                self.publish(None);
+            }
+        }
+    }
+
+    fn trigger_uinput(&mut self, binding: &str) -> Result<(), String> {
+        let codes = binding_to_evdev(binding)?;
+        if self.uinput.is_none() {
+            match UinputKeyboard::open() {
+                Ok(kb) => self.uinput = Some(kb),
+                Err(err) => {
+                    self.caps.uinput = probe_uinput();
+                    return Err(err);
+                }
+            }
+        }
+        let Some(kb) = self.uinput.as_mut() else {
+            return Err("Virtual keyboard unavailable".into());
+        };
+        if let Err(err) = kb.send(&codes) {
+            self.uinput = None;
+            self.caps.uinput = probe_uinput();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn trigger_portal(&mut self, binding: &str) -> Result<(), String> {
+        let codes = binding_to_evdev(binding)?;
+        if self.portal.is_none() && !self.authorize_portal() {
+            return Err(self.last_error.clone().unwrap_or_else(|| "RemoteDesktop portal authorization is required.".into()));
+        }
+        let Some(session) = self.portal.as_ref() else {
+            return Err("RemoteDesktop portal session unavailable".into());
+        };
+        if let Err(err) = session.send(&codes) {
+            self.portal = None;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn trigger_xtest(&mut self, binding: &str, require_focus: bool) -> Result<(), String> {
+        if x11_lost() {
+            if let Some((conn, _)) = self.xtest.take() {
+                std::mem::forget(conn);
+            }
+            self.caps.xtest = false;
+            return Err("XWayland connection was lost.".into());
+        }
+        if self.xtest.is_none() {
+            let survive_exit = !require_focus;
+            let conn = Conn::open(survive_exit).ok_or_else(|| "Could not open X11 display ($DISPLAY).".to_string())?;
+            let test = Xf86vmode::open().map_err(|_| "Could not load libXtst.".to_string())?;
+            self.xtest = Some((conn, test));
+        }
+        let Some((conn, test)) = self.xtest.as_ref() else {
+            return Err("XTest unavailable".into());
+        };
+        send_xtest(conn, test, binding, require_focus);
+        if x11_lost() {
+            if let Some((conn, _)) = self.xtest.take() {
+                std::mem::forget(conn);
+            }
+            self.caps.xtest = false;
+            return Err("XWayland connection was lost.".into());
+        }
+        Ok(())
+    }
+}
+
+fn run_worker(
+    ctx: egui::Context,
+    rx: crossbeam_channel::Receiver<HotkeyCmd>,
+    status: Arc<Mutex<HotkeyStatus>>,
+    new_restore_token: Arc<Mutex<Option<String>>>,
+) {
+    let mut state = WorkerState {
+        ctx,
+        status,
+        new_restore_token,
+        configured: WaylandHotkeyBackend::Auto,
+        restore_token: None,
+        caps: Capabilities::probe(),
+        uinput: None,
+        portal: None,
+        xtest: None,
+        last_error: None,
+    };
+    state.publish(None);
+
+    for cmd in rx {
+        match cmd {
+            HotkeyCmd::Trigger(binding) => state.trigger(&binding),
+            HotkeyCmd::Configure(backend, token) => {
+                state.configured = backend;
+                if state.restore_token != token {
+                    state.restore_token = token;
+                }
+                let effective = resolve_backend(backend, state.caps.uinput, state.caps.portal, state.caps.xtest);
+                if effective != Some(WaylandHotkeyBackend::Uinput) {
+                    state.uinput = None;
+                }
+                if effective != Some(WaylandHotkeyBackend::RemoteDesktopPortal) {
+                    state.portal = None;
+                }
+                state.last_error = None;
+                state.publish(None);
+            }
+            HotkeyCmd::Recheck => {
+                state.caps = Capabilities::probe();
+                if !state.caps.uinput {
+                    state.uinput = None;
+                }
+                if !state.caps.portal {
+                    state.portal = None;
+                }
+                state.last_error = None;
+                state.publish(None);
+            }
+            HotkeyCmd::AuthorizePortal => {
+                state.portal = None;
+                state.authorize_portal();
+            }
+        }
+    }
+}
+
+// --- /dev/uinput backend ---
+
+const UI_SET_EVBIT: libc::Ioctl = 0x4004_5564;
+const UI_SET_KEYBIT: libc::Ioctl = 0x4004_5565;
+const UI_DEV_SETUP: libc::Ioctl = 0x405c_5503;
+const UI_DEV_CREATE: libc::Ioctl = 0x5501;
+const UI_DEV_DESTROY: libc::Ioctl = 0x5502;
+const EV_SYN: u16 = 0x00;
+const EV_KEY: u16 = 0x01;
+const SYN_REPORT: u16 = 0x00;
+const BUS_VIRTUAL: u16 = 0x06;
+
+#[repr(C)]
+struct InputId {
+    bustype: u16,
+    vendor: u16,
+    product: u16,
+    version: u16,
+}
+
+#[repr(C)]
+struct UinputSetup {
+    id: InputId,
+    name: [u8; 80],
+    ff_effects_max: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<UinputSetup>() == 92);
+
+struct UinputKeyboard {
+    file: File,
+}
+
+impl UinputKeyboard {
+    fn open() -> Result<Self, String> {
+        let file = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/uinput")
+            .map_err(|e| format!("Could not open /dev/uinput: {e}"))?;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is a valid open `/dev/uinput` descriptor and `setup` matches `struct uinput_setup`.
+        unsafe {
+            if libc::ioctl(fd, UI_SET_EVBIT, libc::c_int::from(EV_KEY)) < 0
+                || libc::ioctl(fd, UI_SET_EVBIT, libc::c_int::from(EV_SYN)) < 0
+            {
+                return Err(format!("uinput UI_SET_EVBIT failed: {}", std::io::Error::last_os_error()));
+            }
+            for code in 1..=248 {
+                if libc::ioctl(fd, UI_SET_KEYBIT, code as libc::c_int) < 0 {
+                    return Err(format!("uinput UI_SET_KEYBIT failed: {}", std::io::Error::last_os_error()));
+                }
+            }
+            let mut setup = UinputSetup {
+                id: InputId {
+                    bustype: BUS_VIRTUAL,
+                    vendor: 0x1234,
+                    product: 0x5678,
+                    version: 1,
+                },
+                name: [0; 80],
+                ff_effects_max: 0,
+            };
+            let label = b"Elite Nexus Virtual Keyboard";
+            setup.name[..label.len()].copy_from_slice(label);
+            if libc::ioctl(fd, UI_DEV_SETUP, &setup) < 0 {
+                return Err(format!("uinput UI_DEV_SETUP failed: {}", std::io::Error::last_os_error()));
+            }
+            if libc::ioctl(fd, UI_DEV_CREATE) < 0 {
+                return Err(format!("uinput UI_DEV_CREATE failed: {}", std::io::Error::last_os_error()));
+            }
+        }
+        // Let udev/libinput register the new input node before the first key event.
+        thread::sleep(Duration::from_millis(150));
+        Ok(Self { file })
+    }
+
+    fn send(&mut self, codes: &[u16]) -> Result<(), String> {
+        for &code in codes {
+            self.write_event(EV_KEY, code, 1)?;
+        }
+        self.write_event(EV_SYN, SYN_REPORT, 0)?;
+        self.file.flush().map_err(|e| format!("uinput flush failed: {e}"))?;
+        thread::sleep(HOLD_KEY);
+        for &code in codes.iter().rev() {
+            self.write_event(EV_KEY, code, 0)?;
+        }
+        self.write_event(EV_SYN, SYN_REPORT, 0)?;
+        self.file.flush().map_err(|e| format!("uinput flush failed: {e}"))?;
+        Ok(())
+    }
+
+    fn write_event(&mut self, kind: u16, code: u16, value: i32) -> Result<(), String> {
+        // `struct input_event` on 64-bit Linux: 16-byte timeval (0 = kernel timestamps it), u16 type, u16 code, i32 value.
+        let mut buf = [0u8; 24];
+        buf[16..18].copy_from_slice(&kind.to_ne_bytes());
+        buf[18..20].copy_from_slice(&code.to_ne_bytes());
+        buf[20..24].copy_from_slice(&value.to_ne_bytes());
+        self.file.write_all(&buf).map_err(|e| format!("uinput write failed: {e}"))
+    }
+}
+
+impl Drop for UinputKeyboard {
+    fn drop(&mut self) {
+        // SAFETY: `self.file` owns a live `/dev/uinput` descriptor.
+        unsafe {
+            let _ = libc::ioctl(self.file.as_raw_fd(), UI_DEV_DESTROY);
+        }
+    }
+}
+
+fn probe_uinput() -> bool {
+    OpenOptions::new().write(true).open("/dev/uinput").is_ok()
+}
+
+// --- XDG RemoteDesktop portal backend (zbus over session D-Bus) ---
+
+static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+enum PortalAuthError {
+    Cancelled,
+    Failed(String),
+}
+
+struct PortalSession {
+    conn: Connection,
+    session_path: OwnedObjectPath,
+}
+
+impl Drop for PortalSession {
+    fn drop(&mut self) {
+        if let Ok(proxy) = Proxy::new(
+            &self.conn,
+            "org.freedesktop.portal.Desktop",
+            self.session_path.as_ref(),
+            "org.freedesktop.portal.Session",
+        ) {
+            let _ = proxy.call::<_, _, ()>("Close", &());
+        }
+    }
+}
+
+fn probe_portal() -> bool {
+    let Ok(conn) = Connection::session() else {
+        return false;
+    };
+    let Ok(proxy) = Proxy::new(
+        &conn,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.RemoteDesktop",
+    ) else {
+        return false;
+    };
+    // Device type bit 1 == KEYBOARD.
+    proxy
+        .get_property::<u32>("AvailableDeviceTypes")
+        .is_ok_and(|types| (types & 1) != 0)
+}
+
+fn portal_request(
+    conn: &Connection,
+    sender: &str,
+    call: impl FnOnce(&str) -> zbus::Result<OwnedObjectPath>,
+) -> Result<(u32, HashMap<String, OwnedValue>), PortalAuthError> {
+    let token = format!("nexus_{}_{}", std::process::id(), NEXT_TOKEN.fetch_add(1, Ordering::Relaxed));
+    let expected = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
+    let proxy = Proxy::new(
+        conn,
+        "org.freedesktop.portal.Desktop",
+        expected.as_str(),
+        "org.freedesktop.portal.Request",
+    )
+    .map_err(|e| PortalAuthError::Failed(e.to_string()))?;
+    let mut signals = proxy
+        .receive_signal("Response")
+        .map_err(|e| PortalAuthError::Failed(e.to_string()))?;
+    let actual = call(&token).map_err(|e| PortalAuthError::Failed(e.to_string()))?;
+    if actual.as_str() != expected {
+        let fallback = Proxy::new(
+            conn,
+            "org.freedesktop.portal.Desktop",
+            actual.as_ref(),
+            "org.freedesktop.portal.Request",
+        )
+        .map_err(|e| PortalAuthError::Failed(e.to_string()))?;
+        signals = fallback
+            .receive_signal("Response")
+            .map_err(|e| PortalAuthError::Failed(e.to_string()))?;
+    }
+    let msg = signals
+        .next()
+        .ok_or_else(|| PortalAuthError::Failed("Portal closed before replying".into()))?;
+    msg.body()
+        .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+        .map_err(|e| PortalAuthError::Failed(e.to_string()))
+}
+
+impl PortalSession {
+    fn authorize(restore_token: Option<&str>) -> Result<(Self, Option<String>), PortalAuthError> {
+        let conn = Connection::session().map_err(|e| PortalAuthError::Failed(e.to_string()))?;
+        let unique = conn
+            .unique_name()
+            .ok_or_else(|| PortalAuthError::Failed("Session D-Bus connection has no unique name".into()))?;
+        let sender = unique.as_str().trim_start_matches(':').replace('.', "_");
+        let rd = Proxy::new(
+            &conn,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.RemoteDesktop",
+        )
+        .map_err(|e| PortalAuthError::Failed(e.to_string()))?;
+
+        let (code, created) = portal_request(&conn, &sender, |handle_token| {
+            let sess_token = format!("nexus_sess_{}_{}", std::process::id(), NEXT_TOKEN.fetch_add(1, Ordering::Relaxed));
+            let mut opts = HashMap::<&str, Value<'_>>::new();
+            opts.insert("handle_token", Value::from(handle_token));
+            opts.insert("session_handle_token", Value::from(sess_token));
+            rd.call("CreateSession", &(opts,))
+        })?;
+        if code != 0 {
+            return Err(if code == 1 {
+                PortalAuthError::Cancelled
+            } else {
+                PortalAuthError::Failed(format!("CreateSession failed (code {code})"))
+            });
+        }
+        let session_str = created
+            .get("session_handle")
+            .and_then(|v| match &**v {
+                Value::Str(s) => Some(s.as_str().to_owned()),
+                Value::ObjectPath(p) => Some(p.as_str().to_owned()),
+                _ => None,
+            })
+            .ok_or_else(|| PortalAuthError::Failed("Portal returned no session_handle".into()))?;
+        let session_path =
+            OwnedObjectPath::try_from(session_str).map_err(|e| PortalAuthError::Failed(e.to_string()))?;
+
+        let (code, _) = portal_request(&conn, &sender, |handle_token| {
+            let mut opts = HashMap::<&str, Value<'_>>::new();
+            opts.insert("handle_token", Value::from(handle_token));
+            // Device type 1 = KEYBOARD, persist_mode 2 = persist until explicitly revoked.
+            opts.insert("types", Value::from(1u32));
+            opts.insert("persist_mode", Value::from(2u32));
+            if let Some(tok) = restore_token.filter(|t| !t.is_empty()) {
+                opts.insert("restore_token", Value::from(tok));
+            }
+            rd.call("SelectDevices", &(session_path.as_ref(), opts))
+        })?;
+        if code != 0 {
+            return Err(if code == 1 {
+                PortalAuthError::Cancelled
+            } else {
+                PortalAuthError::Failed(format!("SelectDevices failed (code {code})"))
+            });
+        }
+
+        let (code, started) = portal_request(&conn, &sender, |handle_token| {
+            let mut opts = HashMap::<&str, Value<'_>>::new();
+            opts.insert("handle_token", Value::from(handle_token));
+            rd.call("Start", &(session_path.as_ref(), "", opts))
+        })?;
+        if code != 0 {
+            return Err(if code == 1 {
+                PortalAuthError::Cancelled
+            } else {
+                PortalAuthError::Failed(format!("Start failed (code {code})"))
+            });
+        }
+        let new_token = started
+            .get("restore_token")
+            .and_then(|v| <&str>::try_from(v).ok().map(str::to_owned))
+            .filter(|t| !t.is_empty());
+        Ok((Self { conn, session_path }, new_token))
+    }
+
+    fn send(&self, codes: &[u16]) -> Result<(), String> {
+        let rd = Proxy::new(
+            &self.conn,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.RemoteDesktop",
+        )
+        .map_err(|e| e.to_string())?;
+        let opts = HashMap::<&str, Value<'_>>::new();
+        for &code in codes {
+            rd.call::<_, _, ()>("NotifyKeyboardKeycode", &(self.session_path.as_ref(), &opts, i32::from(code), 1u32))
+                .map_err(|e| format!("Portal key press failed: {e}"))?;
+        }
+        thread::sleep(HOLD_KEY);
+        for &code in codes.iter().rev() {
+            rd.call::<_, _, ()>("NotifyKeyboardKeycode", &(self.session_path.as_ref(), &opts, i32::from(code), 0u32))
+                .map_err(|e| format!("Portal key release failed: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+// --- X11 / XWayland XTest backend ---
+
+fn probe_xtest() -> bool {
+    std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) && Xf86vmode::open().is_ok()
+}
+
+fn send_xtest(conn: &Conn, test: &Xf86vmode, binding: &str, require_focus: bool) {
+    if require_focus && !conn.game_has_focus() {
         return;
     }
     let display = conn.display;
@@ -77,17 +738,212 @@ fn send(conn: &Conn, test: &Xf86vmode, binding: &str) {
                 codes.push(code);
             }
         }
-        if codes.is_empty() || !conn.game_has_focus() {
+        if codes.is_empty() || (require_focus && !conn.game_has_focus()) {
             return;
         }
         for &code in &codes {
             (test.XTestFakeKeyEvent)(display, u32::from(code), 1, 0);
         }
         (conn.lib.XFlush)(display);
-        thread::sleep(Duration::from_millis(55));
+        thread::sleep(HOLD_KEY);
         for code in codes.into_iter().rev() {
             (test.XTestFakeKeyEvent)(display, u32::from(code), 0, 0);
         }
         (conn.lib.XFlush)(display);
+    }
+}
+
+// --- Shared evdev key mapping (used by both /dev/uinput and XDG RemoteDesktop portal) ---
+
+fn binding_to_evdev(binding: &str) -> Result<Vec<u16>, String> {
+    let binding = binding.trim();
+    if binding.is_empty() {
+        return Err("Empty hotkey binding".into());
+    }
+    let parts: Vec<_> = if binding == "+" || binding.contains(" + ") {
+        binding.split(" + ").collect()
+    } else {
+        binding.split('+').map(str::trim).collect()
+    };
+    let has_side = |left, right| parts.contains(&left) || parts.contains(&right);
+    let mut modifiers = Vec::new();
+    let mut keys = Vec::new();
+    for part in parts.iter().copied() {
+        let modifier = match part {
+            "Ctrl" | "Control" if has_side("ControlLeft", "ControlRight") => continue,
+            "Alt" if has_side("AltLeft", "AltRight") => continue,
+            "Shift" if has_side("ShiftLeft", "ShiftRight") => continue,
+            "Cmd" if has_side("SuperLeft", "SuperRight") => continue,
+            "Ctrl" | "Control" | "ControlLeft" => Some(29),
+            "ControlRight" => Some(97),
+            "Alt" | "AltLeft" => Some(56),
+            "AltRight" => Some(100),
+            "Shift" | "ShiftLeft" => Some(42),
+            "ShiftRight" => Some(54),
+            "Cmd" | "Meta" | "Super" | "SuperLeft" => Some(125),
+            "SuperRight" => Some(126),
+            _ => None,
+        };
+        if let Some(code) = modifier {
+            modifiers.push(code);
+            continue;
+        }
+        let key = Key::from_name(part).ok_or_else(|| format!("Unknown key {part:?}"))?;
+        let (shift, code) = egui_key_to_evdev(key)?;
+        if shift {
+            modifiers.push(42);
+        }
+        keys.push(code);
+    }
+    let mut chord = Vec::new();
+    for code in modifiers.into_iter().chain(keys) {
+        if !chord.contains(&code) {
+            chord.push(code);
+        }
+    }
+    if chord.is_empty() {
+        return Err(format!("No usable keys in binding {binding:?}"));
+    }
+    Ok(chord)
+}
+
+fn egui_key_to_evdev(key: Key) -> Result<(bool, u16), String> {
+    Ok(match key {
+        Key::Escape => (false, 1),
+        Key::Num1 => (false, 2),
+        Key::Num2 => (false, 3),
+        Key::Num3 => (false, 4),
+        Key::Num4 => (false, 5),
+        Key::Num5 => (false, 6),
+        Key::Num6 => (false, 7),
+        Key::Num7 => (false, 8),
+        Key::Num8 => (false, 9),
+        Key::Num9 => (false, 10),
+        Key::Num0 => (false, 11),
+        Key::Minus => (false, 12),
+        Key::Equals => (false, 13),
+        Key::Plus => (true, 13),
+        Key::Backspace => (false, 14),
+        Key::Tab => (false, 15),
+        Key::Q => (false, 16),
+        Key::W => (false, 17),
+        Key::E => (false, 18),
+        Key::R => (false, 19),
+        Key::T => (false, 20),
+        Key::Y => (false, 21),
+        Key::U => (false, 22),
+        Key::I => (false, 23),
+        Key::O => (false, 24),
+        Key::P => (false, 25),
+        Key::OpenBracket => (false, 26),
+        Key::OpenCurlyBracket => (true, 26),
+        Key::CloseBracket => (false, 27),
+        Key::CloseCurlyBracket => (true, 27),
+        Key::Enter => (false, 28),
+        Key::ControlLeft => (false, 29),
+        Key::A => (false, 30),
+        Key::S => (false, 31),
+        Key::D => (false, 32),
+        Key::F => (false, 33),
+        Key::G => (false, 34),
+        Key::H => (false, 35),
+        Key::J => (false, 36),
+        Key::K => (false, 37),
+        Key::L => (false, 38),
+        Key::Semicolon => (false, 39),
+        Key::Colon => (true, 39),
+        Key::Quote => (false, 40),
+        Key::Backtick => (false, 41),
+        Key::ShiftLeft => (false, 42),
+        Key::Backslash => (false, 43),
+        Key::Pipe => (true, 43),
+        Key::Z => (false, 44),
+        Key::X => (false, 45),
+        Key::C => (false, 46),
+        Key::V => (false, 47),
+        Key::B => (false, 48),
+        Key::N => (false, 49),
+        Key::M => (false, 50),
+        Key::Comma => (false, 51),
+        Key::Period => (false, 52),
+        Key::Slash => (false, 53),
+        Key::Questionmark => (true, 53),
+        Key::ShiftRight => (false, 54),
+        Key::AltLeft => (false, 56),
+        Key::Space => (false, 57),
+        Key::F1 => (false, 59),
+        Key::F2 => (false, 60),
+        Key::F3 => (false, 61),
+        Key::F4 => (false, 62),
+        Key::F5 => (false, 63),
+        Key::F6 => (false, 64),
+        Key::F7 => (false, 65),
+        Key::F8 => (false, 66),
+        Key::F9 => (false, 67),
+        Key::F10 => (false, 68),
+        Key::IntlBackslash => (false, 86),
+        Key::F11 => (false, 87),
+        Key::F12 => (false, 88),
+        Key::ControlRight => (false, 97),
+        Key::AltRight => (false, 100),
+        Key::Home => (false, 102),
+        Key::ArrowUp => (false, 103),
+        Key::PageUp => (false, 104),
+        Key::ArrowLeft => (false, 105),
+        Key::ArrowRight => (false, 106),
+        Key::End => (false, 107),
+        Key::ArrowDown => (false, 108),
+        Key::PageDown => (false, 109),
+        Key::Insert => (false, 110),
+        Key::Delete => (false, 111),
+        Key::SuperLeft => (false, 125),
+        Key::SuperRight => (false, 126),
+        Key::Copy => (false, 133),
+        Key::Paste => (false, 135),
+        Key::Cut => (false, 137),
+        Key::BrowserBack => (false, 158),
+        Key::Exclamationmark => (true, 2),
+        Key::F13 => (false, 183),
+        Key::F14 => (false, 184),
+        Key::F15 => (false, 185),
+        Key::F16 => (false, 186),
+        Key::F17 => (false, 187),
+        Key::F18 => (false, 188),
+        Key::F19 => (false, 189),
+        Key::F20 => (false, 190),
+        Key::F21 => (false, 191),
+        Key::F22 => (false, 192),
+        Key::F23 => (false, 193),
+        Key::F24 => (false, 194),
+        other => return Err(format!("Unsupported hotkey key {:?}", other.name())),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_backend_in_priority_order_and_respects_override() {
+        use WaylandHotkeyBackend as B;
+        assert_eq!(resolve_backend(B::Auto, true, true, true), Some(B::Uinput));
+        assert_eq!(resolve_backend(B::Auto, false, true, true), Some(B::RemoteDesktopPortal));
+        assert_eq!(resolve_backend(B::Auto, false, false, true), Some(B::XWaylandXTest));
+        assert_eq!(resolve_backend(B::Auto, false, false, false), None);
+
+        assert_eq!(resolve_backend(B::Uinput, false, true, true), None);
+        assert_eq!(resolve_backend(B::RemoteDesktopPortal, true, true, false), Some(B::RemoteDesktopPortal));
+        assert_eq!(resolve_backend(B::XWaylandXTest, true, true, false), None);
+    }
+
+    #[test]
+    fn converts_hotkey_chords_to_evdev_keycodes() {
+        assert_eq!(binding_to_evdev("K").unwrap(), vec![37]);
+        assert_eq!(binding_to_evdev("Ctrl + G").unwrap(), vec![29, 34]);
+        assert_eq!(binding_to_evdev("Shift + ArrowUp").unwrap(), vec![42, 103]);
+        assert_eq!(binding_to_evdev("ShiftRight + F12").unwrap(), vec![54, 88]);
+        assert_eq!(binding_to_evdev("+").unwrap(), vec![42, 13]);
+        assert!(binding_to_evdev("").is_err());
+        assert!(binding_to_evdev("NoSuchKey").is_err());
     }
 }

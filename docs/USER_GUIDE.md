@@ -426,7 +426,12 @@ Keys are sent only when the game is in front. A spoken reply confirms recognitio
 
 Linux installation needs **unzip**. Microphone capture uses **parec** and device selection uses **pactl**
 (usually in **pulseaudio-utils**) with PulseAudio or PipeWire's PulseAudio compatibility layer.
-Hotkeys require X11 and **libXtst**. On Wayland, commands can trigger spoken replies only.
+On X11, hotkeys use **libXtst** and fire only while the game window has focus. On Wayland, open
+Settings › Voice commands › **Wayland hotkeys** › **Advanced setup…** to choose between **/dev/uinput**
+(needs a udev rule granting user write access), the **XDG RemoteDesktop portal** (one-time desktop approval),
+or **XWayland XTest** (default **Automatic** picks the first available backend in that order). Because Wayland cannot
+verify which other app window has focus, Wayland hotkeys fire whenever the game is running and Elite Nexus is not
+focused — pause listening when typing in other apps.
 
 ## Data & privacy
 
