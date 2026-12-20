@@ -2856,6 +2856,7 @@ dependencies = [
  "egui_extras",
  "embed-resource",
  "flate2",
+ "futures-lite",
  "getrandom 0.4.3",
  "image",
  "libc",

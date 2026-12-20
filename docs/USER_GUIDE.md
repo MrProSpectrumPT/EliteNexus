@@ -432,6 +432,9 @@ Settings › Voice commands › **Wayland hotkeys** › **Advanced setup…** to
 or **XWayland XTest** (default **Automatic** picks the first available backend in that order). Because Wayland cannot
 verify which other app window has focus, Wayland hotkeys fire whenever the game is running and Elite Nexus is not
 focused — pause listening when typing in other apps.
+When the portal needs a session, authorize it in Advanced setup before playing. If a command starts approval,
+repeat it after approval. Keys are skipped during approval and cleared on backend changes or when listening stops.
+If the desktop does not respond within a minute, try again in Advanced setup.
 
 ## Data & privacy
 

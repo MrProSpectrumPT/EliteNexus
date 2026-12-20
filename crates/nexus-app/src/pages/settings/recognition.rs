@@ -378,7 +378,7 @@ fn wayland_hotkeys_dialog(ctx: &egui::Context, cx: &mut SettingsCtx<'_>) {
                         ui.colored_label(pal::GOOD, "Enabled — authorized via XDG RemoteDesktop portal.");
                     }
                     PortalState::SavedToken => {
-                        ui.label(RichText::new("Saved portal permission found — restores automatically on the first hotkey.").color(pal::DIM));
+                        ui.label(RichText::new("Saved permission found. Authorize now or repeat the first command after the session is restored.").color(pal::DIM));
                         ui.add_space(6.0);
                         if widgets::primary_button(ui, "Authorize now").clicked() {
                             service.authorize_portal();
@@ -389,7 +389,7 @@ fn wayland_hotkeys_dialog(ctx: &egui::Context, cx: &mut SettingsCtx<'_>) {
                         ctx.request_repaint_after(Duration::from_millis(100));
                     }
                     PortalState::NotAuthorized => {
-                        ui.label(RichText::new("Requires one-time desktop approval to send keyboard events.").color(pal::DIM));
+                        ui.label(RichText::new("Approve keyboard access before playing. Commands during approval are skipped.").color(pal::DIM));
                         ui.add_space(6.0);
                         if widgets::primary_button(ui, "Authorize now").clicked() {
                             service.authorize_portal();

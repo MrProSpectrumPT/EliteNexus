@@ -8,6 +8,9 @@ the summary it opens with (the lines before its first group), with a link to the
 
 ### Added
 
+* Linux voice commands can send hotkeys on Wayland using uinput, the desktop portal or XWayland XTest.
+  Open Settings › Voice commands › Wayland hotkeys to choose a backend. Pause listening when using other apps.
+
 - **Piper (Kristin)** is an optional offline English voice for Windows and Linux x64. Install it from Voice and alerts in Settings. The model stays loaded and generates each line on demand without storing audio.
 - **Voice commands on Windows and Linux x64** use the optional offline Vosk English Small model. Search the 55 presets, filter enabled commands and edit phrases, replies and hotkeys side by side. Added shorter commands and acknowledgements. Listening retries automatically after microphone or model failures. Game hotkeys work on Windows and X11.
 - **Voice packages** show download and installation progress for Piper and Vosk. Removing Vosk keeps your commands. Piper restarts an unresponsive voice process and retries the phrase once.

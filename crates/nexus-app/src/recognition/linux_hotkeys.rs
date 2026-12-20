@@ -62,55 +62,131 @@ impl Default for HotkeyStatus {
     }
 }
 
+// Control changes supersede pending keys. No lock is held during I/O or portal approval.
+#[derive(Default)]
+struct Pending {
+    config: Option<(WaylandHotkeyBackend, Option<String>)>,
+    recheck: bool,
+    authorize: bool,
+    approving: bool,
+    keys: std::collections::VecDeque<(String, Duration)>,
+    generation: u64,
+}
+
+impl Pending {
+    fn invalidate(&mut self) {
+        self.keys.clear();
+        self.authorize = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn enqueue(&mut self, binding: &str) {
+        if !self.approving && !self.authorize && self.keys.len() < 16 && !binding.trim().is_empty() {
+            self.keys.push_back((binding.to_owned(), suspend_time()));
+        }
+    }
+
+    fn next(&mut self) -> Option<HotkeyCmd> {
+        if let Some((backend, token)) = self.config.take() {
+            return Some(HotkeyCmd::Configure(backend, token));
+        }
+        if std::mem::take(&mut self.recheck) {
+            return Some(HotkeyCmd::Recheck);
+        }
+        if std::mem::take(&mut self.authorize) {
+            return Some(HotkeyCmd::AuthorizePortal);
+        }
+        self.keys.pop_front().map(|(key, sleep)| HotkeyCmd::Trigger(key, sleep, self.generation))
+    }
+}
+
+// BOOTTIME includes suspend, MONOTONIC excludes it. CPU load advances both clocks.
+fn suspend_time() -> Duration {
+    fn clock(id: libc::clockid_t) -> Duration {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: ts is writable and the clock IDs are Linux constants.
+        if unsafe { libc::clock_gettime(id, &mut ts) } != 0 {
+            return Duration::ZERO;
+        }
+        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
+    clock(libc::CLOCK_BOOTTIME).saturating_sub(clock(libc::CLOCK_MONOTONIC))
+}
+
 enum HotkeyCmd {
-    Trigger(String),
+    Trigger(String, Duration, u64),
     Configure(WaylandHotkeyBackend, Option<String>),
     Recheck,
     AuthorizePortal,
 }
 
 pub(super) struct GameHotkeys {
-    tx: Sender<HotkeyCmd>,
+    tx: Sender<()>,
+    pending: Arc<Mutex<Pending>>,
     status: Arc<Mutex<HotkeyStatus>>,
     new_restore_token: Arc<Mutex<Option<String>>>,
 }
 
+impl Drop for GameHotkeys {
+    fn drop(&mut self) {
+        self.invalidate();
+    }
+}
+
 impl GameHotkeys {
     pub(super) fn start(ctx: egui::Context) -> Self {
-        let (tx, rx) = bounded::<HotkeyCmd>(16);
+        let (tx, rx) = bounded::<()>(1);
+        let pending = Arc::new(Mutex::new(Pending::default()));
+        let queue = pending.clone();
         let status = Arc::new(Mutex::new(HotkeyStatus::default()));
         let new_restore_token = Arc::new(Mutex::new(None));
         let worker_status = status.clone();
         let worker_token = new_restore_token.clone();
         if let Err(e) = thread::Builder::new().name("nexus-game-hotkeys".into()).spawn(move || {
-            run_worker(ctx, rx, worker_status, worker_token);
+            run_worker(ctx, rx, worker_status, worker_token, queue);
         }) {
             tracing::warn!(%e, "Could not start voice hotkeys");
             status.lock().last_error = Some(e.to_string());
         }
         Self {
             tx,
+            pending,
             status,
             new_restore_token,
         }
     }
 
     pub(super) fn trigger(&self, binding: &str) {
-        if !binding.trim().is_empty() {
-            let _ = self.tx.try_send(HotkeyCmd::Trigger(binding.to_owned()));
-        }
+        self.pending.lock().enqueue(binding);
+        // A full channel already has a wake-up queued.
+        let _ = self.tx.try_send(());
+    }
+
+    pub(super) fn invalidate(&self) {
+        self.pending.lock().invalidate();
     }
 
     pub(super) fn configure(&self, backend: WaylandHotkeyBackend, restore_token: Option<String>) {
-        let _ = self.tx.send(HotkeyCmd::Configure(backend, restore_token));
+        let mut queue = self.pending.lock();
+        queue.invalidate();
+        queue.config = Some((backend, restore_token));
+        let _ = self.tx.try_send(());
     }
 
     pub(super) fn recheck(&self) {
-        let _ = self.tx.send(HotkeyCmd::Recheck);
+        let mut queue = self.pending.lock();
+        queue.invalidate();
+        queue.recheck = true;
+        let _ = self.tx.try_send(());
     }
 
     pub(super) fn authorize_portal(&self) {
-        let _ = self.tx.send(HotkeyCmd::AuthorizePortal);
+        let mut queue = self.pending.lock();
+        if !queue.approving && !queue.authorize {
+            queue.invalidate();
+            queue.authorize = true;
+            let _ = self.tx.try_send(());
+        }
     }
 
     pub(super) fn status(&self) -> HotkeyStatus {
@@ -158,6 +234,7 @@ fn resolve_backend(configured: WaylandHotkeyBackend, uinput: bool, portal: bool,
 }
 
 struct WorkerState {
+    pending: Arc<Mutex<Pending>>,
     ctx: egui::Context,
     status: Arc<Mutex<HotkeyStatus>>,
     new_restore_token: Arc<Mutex<Option<String>>>,
@@ -198,17 +275,33 @@ impl WorkerState {
         self.ctx.request_repaint();
     }
 
-    fn authorize_portal(&mut self) -> bool {
+    fn authorize_portal(&mut self) {
+        let generation = {
+            let mut queue = self.pending.lock();
+            queue.approving = true;
+            queue.keys.clear();
+            queue.generation
+        };
+        self.request_portal(generation);
+        self.pending.lock().approving = false;
+    }
+
+    fn request_portal(&mut self, generation: u64) {
         self.caps.portal = probe_portal();
         if !self.caps.portal {
             self.portal = None;
             self.last_error = Some("XDG RemoteDesktop portal is unavailable on this desktop session.".into());
             self.publish(Some(PortalState::Unavailable));
-            return false;
+            return;
         }
         self.last_error = None;
         self.publish(Some(PortalState::Authorizing));
-        match PortalSession::authorize(self.restore_token.as_deref()) {
+        let result = PortalSession::authorize(self.restore_token.as_deref(), &self.pending, generation);
+        if self.pending.lock().generation != generation {
+            self.publish(None);
+            return;
+        }
+        match result {
             Ok((session, new_token)) => {
                 self.portal = Some(session);
                 if let Some(token) = new_token {
@@ -216,23 +309,20 @@ impl WorkerState {
                     *self.new_restore_token.lock() = Some(token);
                 }
                 self.publish(Some(PortalState::Authorized));
-                true
             }
             Err(PortalAuthError::Cancelled) => {
                 self.portal = None;
                 self.publish(Some(PortalState::NotAuthorized));
-                false
             }
             Err(PortalAuthError::Failed(msg)) => {
                 self.portal = None;
                 self.last_error = Some(msg.clone());
                 self.publish(Some(PortalState::Error(msg)));
-                false
             }
         }
     }
 
-    fn trigger(&mut self, binding: &str) {
+    fn trigger(&mut self, binding: &str, generation: u64) {
         if !platform::is_wayland_session() {
             if let Err(err) = self.trigger_xtest(binding, true) {
                 self.last_error = Some(err);
@@ -247,7 +337,7 @@ impl WorkerState {
             return;
         };
         let result = match backend {
-            WaylandHotkeyBackend::Uinput => self.trigger_uinput(binding),
+            WaylandHotkeyBackend::Uinput => self.trigger_uinput(binding, generation),
             WaylandHotkeyBackend::RemoteDesktopPortal => self.trigger_portal(binding),
             WaylandHotkeyBackend::XWaylandXTest => self.trigger_xtest(binding, false),
             WaylandHotkeyBackend::Auto => unreachable!("resolve_backend always returns a concrete backend"),
@@ -266,7 +356,7 @@ impl WorkerState {
         }
     }
 
-    fn trigger_uinput(&mut self, binding: &str) -> Result<(), String> {
+    fn trigger_uinput(&mut self, binding: &str, generation: u64) -> Result<(), String> {
         let codes = binding_to_evdev(binding)?;
         if self.uinput.is_none() {
             match UinputKeyboard::open() {
@@ -280,6 +370,8 @@ impl WorkerState {
         let Some(kb) = self.uinput.as_mut() else {
             return Err("Virtual keyboard unavailable".into());
         };
+        // The first open sleeps while the compositor discovers the keyboard.
+        if self.pending.lock().generation != generation { return Ok(()); }
         if let Err(err) = kb.send(&codes) {
             self.uinput = None;
             self.caps.uinput = probe_uinput();
@@ -290,11 +382,10 @@ impl WorkerState {
 
     fn trigger_portal(&mut self, binding: &str) -> Result<(), String> {
         let codes = binding_to_evdev(binding)?;
-        if self.portal.is_none() && !self.authorize_portal() {
-            return Err(self.last_error.clone().unwrap_or_else(|| "RemoteDesktop portal authorization is required.".into()));
-        }
         let Some(session) = self.portal.as_ref() else {
-            return Err("RemoteDesktop portal session unavailable".into());
+            // Never replay the triggering chord after a permission dialog.
+            self.authorize_portal();
+            return self.last_error.clone().map_or(Ok(()), Err);
         };
         if let Err(err) = session.send(&codes) {
             self.portal = None;
@@ -320,7 +411,7 @@ impl WorkerState {
         let Some((conn, test)) = self.xtest.as_ref() else {
             return Err("XTest unavailable".into());
         };
-        send_xtest(conn, test, binding, require_focus);
+        send_xtest(conn, test, binding, require_focus)?;
         if x11_lost() {
             if let Some((conn, _)) = self.xtest.take() {
                 std::mem::forget(conn);
@@ -334,11 +425,13 @@ impl WorkerState {
 
 fn run_worker(
     ctx: egui::Context,
-    rx: crossbeam_channel::Receiver<HotkeyCmd>,
+    rx: crossbeam_channel::Receiver<()>,
     status: Arc<Mutex<HotkeyStatus>>,
     new_restore_token: Arc<Mutex<Option<String>>>,
+    pending: Arc<Mutex<Pending>>,
 ) {
     let mut state = WorkerState {
+        pending: pending.clone(),
         ctx,
         status,
         new_restore_token,
@@ -352,9 +445,18 @@ fn run_worker(
     };
     state.publish(None);
 
-    for cmd in rx {
+    loop {
+        let next = pending.lock().next();
+        let Some(cmd) = next else {
+            if rx.recv().is_err() { break; }
+            continue;
+        };
         match cmd {
-            HotkeyCmd::Trigger(binding) => state.trigger(&binding),
+            HotkeyCmd::Trigger(binding, sleep, generation) => {
+                if pending.lock().generation == generation && suspend_time().abs_diff(sleep) < Duration::from_millis(250) {
+                    state.trigger(&binding, generation);
+                }
+            }
             HotkeyCmd::Configure(backend, token) => {
                 state.configured = backend;
                 if state.restore_token != token {
@@ -418,6 +520,25 @@ struct UinputSetup {
 
 const _: () = assert!(std::mem::size_of::<UinputSetup>() == 92);
 
+// Keep the first error but always attempt every release, including a press with a lost reply.
+fn send_chord<T: Copy>(codes: &[T], mut event: impl FnMut(Option<T>, bool) -> Result<(), String>) -> Result<(), String> {
+    let mut attempted = 0;
+    let mut result = Ok(());
+    for &code in codes {
+        attempted += 1;
+        result = event(Some(code), true);
+        if result.is_err() { break; }
+    }
+    if result.is_ok() {
+        result = event(None, true);
+        if result.is_ok() { thread::sleep(HOLD_KEY); }
+    }
+    for &code in codes[..attempted].iter().rev() {
+        result = result.and(event(Some(code), false));
+    }
+    result.and(event(None, false))
+}
+
 struct UinputKeyboard {
     file: File,
 }
@@ -467,18 +588,10 @@ impl UinputKeyboard {
     }
 
     fn send(&mut self, codes: &[u16]) -> Result<(), String> {
-        for &code in codes {
-            self.write_event(EV_KEY, code, 1)?;
-        }
-        self.write_event(EV_SYN, SYN_REPORT, 0)?;
-        self.file.flush().map_err(|e| format!("uinput flush failed: {e}"))?;
-        thread::sleep(HOLD_KEY);
-        for &code in codes.iter().rev() {
-            self.write_event(EV_KEY, code, 0)?;
-        }
-        self.write_event(EV_SYN, SYN_REPORT, 0)?;
-        self.file.flush().map_err(|e| format!("uinput flush failed: {e}"))?;
-        Ok(())
+        send_chord(codes, |code, down| match code {
+            Some(code) => self.write_event(EV_KEY, code, i32::from(down)),
+            None => self.write_event(EV_SYN, SYN_REPORT, 0),
+        })
     }
 
     fn write_event(&mut self, kind: u16, code: u16, value: i32) -> Result<(), String> {
@@ -531,8 +644,12 @@ impl Drop for PortalSession {
     }
 }
 
+fn portal_connection() -> zbus::Result<Connection> {
+    zbus::blocking::connection::Builder::session()?.method_timeout(Duration::from_secs(5)).build()
+}
+
 fn probe_portal() -> bool {
-    let Ok(conn) = Connection::session() else {
+    let Ok(conn) = portal_connection() else {
         return false;
     };
     let Ok(proxy) = Proxy::new(
@@ -549,11 +666,42 @@ fn probe_portal() -> bool {
         .is_ok_and(|types| (types & 1) != 0)
 }
 
+struct Approval<'a> {
+    pending: &'a Mutex<Pending>,
+    generation: u64,
+    runtime: tokio::runtime::Runtime,
+    started: std::time::Instant,
+}
+
+impl Approval<'_> {
+    fn wait<T>(&self, response: impl std::future::Future<Output = Option<T>>) -> Result<T, PortalAuthError> {
+        self.runtime.block_on(async {
+            tokio::pin!(response);
+            loop {
+                if self.pending.lock().generation != self.generation {
+                    return Err(PortalAuthError::Cancelled);
+                }
+                if self.started.elapsed() >= Duration::from_secs(60) {
+                    return Err(PortalAuthError::Failed("Desktop approval timed out. Try again.".into()));
+                }
+                if let Ok(msg) = tokio::time::timeout(Duration::from_millis(100), &mut response).await {
+                    return msg.ok_or_else(|| PortalAuthError::Failed("Portal closed before replying".into()));
+                }
+            }
+        })
+    }
+}
+
 fn portal_request(
+    approval: &Approval<'_>,
     conn: &Connection,
     sender: &str,
     call: impl FnOnce(&str) -> zbus::Result<OwnedObjectPath>,
 ) -> Result<(u32, HashMap<String, OwnedValue>), PortalAuthError> {
+    use futures_lite::StreamExt;
+    if approval.pending.lock().generation != approval.generation {
+        return Err(PortalAuthError::Cancelled);
+    }
     let token = format!("nexus_{}_{}", std::process::id(), NEXT_TOKEN.fetch_add(1, Ordering::Relaxed));
     let expected = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
     let proxy = Proxy::new(
@@ -563,8 +711,7 @@ fn portal_request(
         "org.freedesktop.portal.Request",
     )
     .map_err(|e| PortalAuthError::Failed(e.to_string()))?;
-    let mut signals = proxy
-        .receive_signal("Response")
+    let mut signals = approval.runtime.block_on(proxy.inner().receive_signal("Response"))
         .map_err(|e| PortalAuthError::Failed(e.to_string()))?;
     let actual = call(&token).map_err(|e| PortalAuthError::Failed(e.to_string()))?;
     if actual.as_str() != expected {
@@ -575,21 +722,31 @@ fn portal_request(
             "org.freedesktop.portal.Request",
         )
         .map_err(|e| PortalAuthError::Failed(e.to_string()))?;
-        signals = fallback
-            .receive_signal("Response")
+        signals = approval.runtime.block_on(fallback.inner().receive_signal("Response"))
             .map_err(|e| PortalAuthError::Failed(e.to_string()))?;
     }
-    let msg = signals
-        .next()
-        .ok_or_else(|| PortalAuthError::Failed("Portal closed before replying".into()))?;
+    let response = approval.wait(signals.next());
+    if response.is_err()
+        && let Ok(request) = Proxy::new(conn, "org.freedesktop.portal.Desktop", actual.as_ref(), "org.freedesktop.portal.Request")
+    {
+        let _ = request.call::<_, _, ()>("Close", &());
+    }
+    let msg = response?;
     msg.body()
         .deserialize::<(u32, HashMap<String, OwnedValue>)>()
         .map_err(|e| PortalAuthError::Failed(e.to_string()))
 }
 
 impl PortalSession {
-    fn authorize(restore_token: Option<&str>) -> Result<(Self, Option<String>), PortalAuthError> {
-        let conn = Connection::session().map_err(|e| PortalAuthError::Failed(e.to_string()))?;
+    fn authorize(restore_token: Option<&str>, pending: &Mutex<Pending>, generation: u64) -> Result<(Self, Option<String>), PortalAuthError> {
+        let conn = portal_connection().map_err(|e| PortalAuthError::Failed(e.to_string()))?;
+        let approval = Approval {
+            pending,
+            generation,
+            runtime: tokio::runtime::Builder::new_current_thread().enable_all().build()
+                .map_err(|e| PortalAuthError::Failed(e.to_string()))?,
+            started: std::time::Instant::now(),
+        };
         let unique = conn
             .unique_name()
             .ok_or_else(|| PortalAuthError::Failed("Session D-Bus connection has no unique name".into()))?;
@@ -602,7 +759,7 @@ impl PortalSession {
         )
         .map_err(|e| PortalAuthError::Failed(e.to_string()))?;
 
-        let (code, created) = portal_request(&conn, &sender, |handle_token| {
+        let (code, created) = portal_request(&approval, &conn, &sender, |handle_token| {
             let sess_token = format!("nexus_sess_{}_{}", std::process::id(), NEXT_TOKEN.fetch_add(1, Ordering::Relaxed));
             let mut opts = HashMap::<&str, Value<'_>>::new();
             opts.insert("handle_token", Value::from(handle_token));
@@ -627,7 +784,7 @@ impl PortalSession {
         let session_path =
             OwnedObjectPath::try_from(session_str).map_err(|e| PortalAuthError::Failed(e.to_string()))?;
 
-        let (code, _) = portal_request(&conn, &sender, |handle_token| {
+        let (code, _) = portal_request(&approval, &conn, &sender, |handle_token| {
             let mut opts = HashMap::<&str, Value<'_>>::new();
             opts.insert("handle_token", Value::from(handle_token));
             // Device type 1 = KEYBOARD, persist_mode 2 = persist until explicitly revoked.
@@ -646,7 +803,7 @@ impl PortalSession {
             });
         }
 
-        let (code, started) = portal_request(&conn, &sender, |handle_token| {
+        let (code, started) = portal_request(&approval, &conn, &sender, |handle_token| {
             let mut opts = HashMap::<&str, Value<'_>>::new();
             opts.insert("handle_token", Value::from(handle_token));
             rd.call("Start", &(session_path.as_ref(), "", opts))
@@ -674,28 +831,23 @@ impl PortalSession {
         )
         .map_err(|e| e.to_string())?;
         let opts = HashMap::<&str, Value<'_>>::new();
-        for &code in codes {
-            rd.call::<_, _, ()>("NotifyKeyboardKeycode", &(self.session_path.as_ref(), &opts, i32::from(code), 1u32))
-                .map_err(|e| format!("Portal key press failed: {e}"))?;
-        }
-        thread::sleep(HOLD_KEY);
-        for &code in codes.iter().rev() {
-            rd.call::<_, _, ()>("NotifyKeyboardKeycode", &(self.session_path.as_ref(), &opts, i32::from(code), 0u32))
-                .map_err(|e| format!("Portal key release failed: {e}"))?;
-        }
-        Ok(())
+        send_chord(codes, |code, down| {
+            let Some(code) = code else { return Ok(()); };
+            rd.call::<_, _, ()>("NotifyKeyboardKeycode", &(self.session_path.as_ref(), &opts, i32::from(code), u32::from(down)))
+                .map_err(|e| format!("Portal keyboard event failed: {e}"))
+        })
     }
 }
 
-// --- X11 / XWayland XTest backend ---
+// --- X11// --- X11 / XWayland XTest backend ---
 
 fn probe_xtest() -> bool {
     std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) && Xf86vmode::open().is_ok()
 }
 
-fn send_xtest(conn: &Conn, test: &Xf86vmode, binding: &str, require_focus: bool) {
+fn send_xtest(conn: &Conn, test: &Xf86vmode, binding: &str, require_focus: bool) -> Result<(), String> {
     if require_focus && !conn.game_has_focus() {
-        return;
+        return Ok(());
     }
     let display = conn.display;
     let mut held = [0; 32];
@@ -725,35 +877,36 @@ fn send_xtest(conn: &Conn, test: &Xf86vmode, binding: &str, require_focus: bool)
                 "=" => "equal",
                 other => other.strip_prefix("Arrow").unwrap_or(other),
             };
-            let Ok(key) = CString::new(name) else { return };
+            let Ok(key) = CString::new(name) else { return Ok(()) };
             let symbol = (conn.lib.XStringToKeysym)(key.as_ptr());
             if symbol == 0 {
-                return;
+                return Ok(());
             }
             let code = (conn.lib.XKeysymToKeycode)(display, symbol);
             if code == 0 {
-                return;
+                return Ok(());
             }
             if held[usize::from(code / 8)] & (1 << (code % 8)) == 0 && !codes.contains(&code) {
                 codes.push(code);
             }
         }
         if codes.is_empty() || (require_focus && !conn.game_has_focus()) {
-            return;
+            return Ok(());
         }
-        for &code in &codes {
-            (test.XTestFakeKeyEvent)(display, u32::from(code), 1, 0);
-        }
-        (conn.lib.XFlush)(display);
-        thread::sleep(HOLD_KEY);
-        for code in codes.into_iter().rev() {
-            (test.XTestFakeKeyEvent)(display, u32::from(code), 0, 0);
-        }
-        (conn.lib.XFlush)(display);
+        send_chord(&codes, |code, down| {
+            if let Some(code) = code {
+                if (test.XTestFakeKeyEvent)(display, u32::from(code), i32::from(down), 0) == 0 {
+                    return Err("XTest keyboard event failed".into());
+                }
+            } else {
+                (conn.lib.XFlush)(display);
+            }
+            Ok(())
+        })
     }
 }
 
-// --- Shared evdev key mapping (used by both /dev/uinput and XDG RemoteDesktop portal) ---
+// --- Shared evdev// --- Shared evdev key mapping (used by both /dev/uinput and XDG RemoteDesktop portal) ---
 
 fn binding_to_evdev(binding: &str) -> Result<Vec<u16>, String> {
     let binding = binding.trim();
@@ -922,6 +1075,67 @@ fn egui_key_to_evdev(key: Key) -> Result<(bool, u16), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_wait_stops_on_timeout_or_context_change() {
+        let pending = Mutex::new(Pending::default());
+        let mut approval = Approval {
+            pending: &pending,
+            generation: 0,
+            started: std::time::Instant::now(),
+            runtime: tokio::runtime::Builder::new_current_thread().enable_time().build().expect("test timer"),
+        };
+        assert!(matches!(approval.wait(std::future::ready(Some(42))), Ok(42)));
+        approval.started -= Duration::from_secs(61);
+        assert!(matches!(approval.wait(std::future::pending::<Option<()>>()), Err(PortalAuthError::Failed(_))));
+        approval.started = std::time::Instant::now();
+        pending.lock().invalidate();
+        assert!(matches!(approval.wait(std::future::pending::<Option<()>>()), Err(PortalAuthError::Cancelled)));
+    }
+
+    #[test]
+    fn release_survives_failed_press_and_release() {
+        let mut events = Vec::new();
+        let err = send_chord(&[1, 2, 3, 4], |code, down| {
+            events.push((code, down));
+            match (code, down) {
+                (Some(3), true) => Err("press".into()),
+                (Some(2), false) => Err("release".into()),
+                _ => Ok(()),
+            }
+        });
+        assert_eq!(err, Err("press".into()));
+        assert_eq!(&events[3..], &[(Some(3), false), (Some(2), false), (Some(1), false), (None, false)]);
+    }
+
+    #[test]
+    fn approval_skips_chords_until_complete() {
+        let mut queue = Pending { authorize: true, ..Default::default() };
+        queue.enqueue("A");
+        assert!(matches!(queue.next(), Some(HotkeyCmd::AuthorizePortal)));
+        queue.approving = true;
+        queue.enqueue("B");
+        queue.invalidate();
+        queue.approving = false;
+        queue.enqueue("C");
+        assert!(matches!(queue.next(), Some(HotkeyCmd::Trigger(key, _, 1)) if key == "C"));
+        assert!(queue.next().is_none());
+    }
+
+    #[test]
+    fn pending_controls_replace_stale_keys_even_at_capacity() {
+        let mut queue = Pending::default();
+        for _ in 0..20 { queue.enqueue("A"); }
+        assert_eq!(queue.keys.len(), 16);
+        queue.invalidate();
+        queue.config = Some((WaylandHotkeyBackend::Auto, None));
+        queue.enqueue("B");
+        assert!(matches!(queue.next(), Some(HotkeyCmd::Configure(..))));
+        assert!(matches!(queue.next(), Some(HotkeyCmd::Trigger(key, _, _)) if key == "B"));
+        queue.approving = true;
+        queue.enqueue("C");
+        assert!(queue.next().is_none());
+    }
 
     #[test]
     fn resolves_backend_in_priority_order_and_respects_override() {

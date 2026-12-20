@@ -37,6 +37,7 @@ pub enum WaylandHotkeyBackend {
     XWaylandXTest,
 }
 
+#[cfg(all(voice_commands, target_os = "linux"))]
 impl WaylandHotkeyBackend {
     pub fn label(self) -> &'static str {
         match self {

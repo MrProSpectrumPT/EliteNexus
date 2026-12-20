@@ -92,6 +92,8 @@ impl Recognition {
     }
 
     pub fn configure(&self, enabled: bool, mic: &str) {
+        #[cfg(target_os = "linux")]
+        self.hotkeys.invalidate();
         let _ = self.requests.send(Request::Configure(enabled, mic.into()));
     }
 
@@ -102,6 +104,8 @@ impl Recognition {
         let _ = self.requests.send(Request::Install(mic.into()));
     }
     pub fn remove(&self) {
+        #[cfg(target_os = "linux")]
+        self.hotkeys.invalidate();
         let _ = self.requests.send(Request::Remove);
     }
 
